@@ -2,6 +2,22 @@
 Change Log
 **********
 
+**Pyro 5.18**
+
+- Fixed race conditions and resource leaks in item stream handling: when a streamed
+  iterator/generator is closed (explicit client close, exhaustion/error, client
+  disconnect or housekeeper expiry), the underlying generator is now finalized
+  exactly once via its ``close()`` so resources such as open files are released
+  deterministically instead of waiting for garbage collection.
+- The streaming response table is now properly synchronized between worker
+  threads and the housekeeper, so concurrent close/iteration/expiry of the same
+  stream can no longer raise KeyErrors or double-reclaim it.
+- A reconnect within the configured linger period correctly claims the lingering
+  stream for the active consumer; once the linger window expires, further
+  iteration returns a clear "item stream terminated" error.
+- A failure while closing one stream no longer prevents cleanup of the other
+  active streams, and a closed stream can never be treated as a valid data source.
+
 **Pyro 5.17**
 
 - Fixed slow ``locate_ns()`` on Windows: skipped reverse DNS lookup of 127.0.1.1 which caused 5+ second delays due to DNS timeout.

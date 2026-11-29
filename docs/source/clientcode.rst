@@ -356,6 +356,14 @@ because the remote generator has been discarded in the meantime.
 Lingering can be disabled completely by setting the value to 0, then all remote generators from a proxy will
 immediately be discarded in the server if the proxy gets disconnected or closed.
 
+A streamed generator is always finalized exactly once, no matter which path ends it: exhaustion or an error
+while producing items, an explicit close of the client-side iterator, the proxy disconnecting, or the
+lifetime/linger housekeeper reclaiming it. The server calls ``close()`` on the underlying generator so its
+cleanup code (``finally`` blocks, context managers, open files and such) runs deterministically rather than
+waiting for garbage collection. Once finalized, the stream is removed immediately and any further iteration
+raises an "item stream terminated" error. Closing or expiring one stream never affects the other streams that
+are still in use.
+
 Remote properties can also be iterators or generators.
 
 There are several examples that use the remote iterator feature. Have a look at the

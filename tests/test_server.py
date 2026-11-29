@@ -96,6 +96,23 @@ class ServerTestObject(object):
         yield "four"
         yield "five"
 
+    def resource_generator(self):
+        # mimics a generator holding a resource (an open file and such)
+        resource = {"closed": False}
+        try:
+            yield "one"
+            yield "two"
+            yield "three"
+        finally:
+            resource["closed"] = True
+            ServerTestObject.last_closed_resource = resource
+
+    def multiple_generators(self):
+        for gen_id in range(10):
+            yield "gen%d-item" % gen_id
+
+    last_closed_resource = None
+
     def response_annotation(self):
         # part of the annotations tests
         if "XYZZ" not in Pyro5.callcontext.current_context.annotations:
@@ -282,7 +299,8 @@ class TestServerOnce:
             p._pyroBind()
             assert p._pyroAttrs == {'value', 'dictionary'}
             assert p._pyroMethods == {'echo', 'getDict', 'divide', 'nonserializableException', 'ping', 'oneway_delay', 'delayAndId', 'delay', 'testargs',
-                              'multiply', 'oneway_multiply', 'getDictAttr', 'iterator', 'generator', 'response_annotation', 'blob', 'new_test_object',
+                              'multiply', 'oneway_multiply', 'getDictAttr', 'iterator', 'generator', 'resource_generator',
+                              'multiple_generators', 'response_annotation', 'blob', 'new_test_object',
                               '__iter__', '__len__', '__getitem__'}
             assert p._pyroOneway == {'oneway_multiply', 'oneway_delay'}
             p._pyroAttrs = None
@@ -833,6 +851,67 @@ class TestServerThreadNoTimeout:
             generator.close()
         finally:
             config.ITER_STREAM_LINGER = orig_linger
+
+    def testGeneratorReleasesResourceOnExhaustion(self):
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            generator = p.resource_generator()
+            assert next(generator) == "one"
+            assert list(generator) == ["two", "three"]  # exhaust it
+            with pytest.raises(StopIteration):
+                next(generator)
+            time.sleep(0.1)
+            assert ServerTestObject.last_closed_resource == {"closed": True}
+
+    def testGeneratorReleasesResourceOnClientClose(self):
+        p = Pyro5.client.Proxy(self.objectUri)
+        generator = p.resource_generator()
+        assert next(generator) == "one"
+        ServerTestObject.last_closed_resource = None
+        generator.close()  # active client close while the generator is paused
+        time.sleep(0.2)
+        assert ServerTestObject.last_closed_resource == {"closed": True}
+        with pytest.raises(StopIteration):
+            next(generator)
+        p._pyroRelease()
+
+    def testGeneratorReleasesResourceOnExpiry(self):
+        orig_lifetime = config.ITER_STREAM_LIFETIME
+        orig_poll = config.POLLTIMEOUT
+        try:
+            config.ITER_STREAM_LIFETIME = 0.3
+            config.POLLTIMEOUT = 0.1
+            p = Pyro5.client.Proxy(self.objectUri)
+            generator = p.resource_generator()
+            assert next(generator) == "one"
+            ServerTestObject.last_closed_resource = None
+            time.sleep(0.8)  # wait for the housekeeper to expire the stream
+            assert ServerTestObject.last_closed_resource == {"closed": True}
+            with pytest.raises(Pyro5.errors.PyroError):
+                next(generator)
+            generator.close()
+            p._pyroRelease()
+        finally:
+            config.ITER_STREAM_LIFETIME = orig_lifetime
+            config.POLLTIMEOUT = orig_poll
+
+    def testOtherStreamsKeepWorkingWhenOneIsClosed(self):
+        p1 = Pyro5.client.Proxy(self.objectUri)
+        p2 = Pyro5.client.Proxy(self.objectUri)
+        try:
+            gen1 = p1.generator()
+            gen2 = p2.generator()
+            assert next(gen1) == "one"
+            assert next(gen2) == "one"
+            gen1.close()  # closing one stream must not touch the other running stream
+            time.sleep(0.1)
+            assert next(gen2) == "two"
+            assert next(gen2) == "three"
+            with pytest.raises(StopIteration):
+                next(gen1)  # closed stream is no longer a valid data source
+            gen2.close()
+        finally:
+            p1._pyroRelease()
+            p2._pyroRelease()
 
 
 class TestServerMultiplexNoTimeout(TestServerThreadNoTimeout):

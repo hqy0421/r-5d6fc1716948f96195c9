@@ -8,6 +8,7 @@ import logging
 import time
 import socket
 import uuid
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -661,6 +662,292 @@ class TestDaemon:
             d2.close()
             c1.close()
             c2.close()
+
+
+class TestStreamResponseLifecycle:
+    """Unit tests for the streaming response table bookkeeping (no network loop)."""
+
+    def setup_method(self):
+        self.orig_lifetime = config.ITER_STREAM_LIFETIME
+        self.orig_linger = config.ITER_STREAM_LINGER
+        config.ITER_STREAM_LIFETIME = 0.0
+        config.ITER_STREAM_LINGER = 30.0
+        self.daemon = Pyro5.server.Daemon(port=0)
+        self.daemon_object = self.daemon.objectsById[Pyro5.core.DAEMON_NAME]
+
+    def teardown_method(self):
+        self.daemon.close()
+        config.ITER_STREAM_LIFETIME = self.orig_lifetime
+        config.ITER_STREAM_LINGER = self.orig_linger
+
+    @staticmethod
+    def tracking_generator(events, name="gen"):
+        try:
+            yield name + "-1"
+            yield name + "-2"
+            yield name + "-3"
+        finally:
+            events.append((name, "closed"))
+
+    def _register_stream(self, gen, client="conn"):
+        is_stream, stream_id = self.daemon._streamResponse(gen, client)
+        assert is_stream and stream_id
+        return stream_id
+
+    def testExhaustionClosesGeneratorOnce(self):
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events))
+        daemon_object = self.daemon_object
+        assert daemon_object.get_next_stream_item(stream_id) == "gen-1"
+        assert daemon_object.get_next_stream_item(stream_id) == "gen-2"
+        assert daemon_object.get_next_stream_item(stream_id) == "gen-3"
+        with pytest.raises(StopIteration):
+            daemon_object.get_next_stream_item(stream_id)
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]   # generator finalized exactly once
+        # subsequent iteration reports a clear termination status
+        with pytest.raises(PyroError) as x:
+            daemon_object.get_next_stream_item(stream_id)
+        assert "item stream terminated" in str(x.value)
+        # closing an already finalized stream is a no-op, not a second cleanup
+        daemon_object.close_stream(stream_id)
+        assert events == [("gen", "closed")]
+
+    def testExplicitCloseFinalizesUnderlyingGenerator(self):
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events))
+        assert self.daemon_object.get_next_stream_item(stream_id) == "gen-1"
+        self.daemon_object.close_stream(stream_id)
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]
+        with pytest.raises(PyroError):
+            self.daemon_object.get_next_stream_item(stream_id)
+        # idempotent: repeated closes do not double-finalize
+        self.daemon_object.close_stream(stream_id)
+        assert events == [("gen", "closed")]
+
+    def testCloseUnknownStreamIsNoop(self):
+        # must not raise even when the stream was already reclaimed
+        self.daemon_object.close_stream("nonexistent-stream-id")
+
+    def testFinalizeOnceAcrossAllPaths(self):
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events))
+        self.daemon_object.get_next_stream_item(stream_id)  # start the generator
+        entry = self.daemon._get_stream_entry(stream_id)
+        # hammer finalize concurrently from many threads: close() may run exactly once
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda _: entry.finalize(self.daemon), range(50)))
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]
+
+    def testLingerAllowsActiveConsumerToContinue(self):
+        config.ITER_STREAM_LINGER = 30.0
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events), client="conn1")
+        assert self.daemon_object.get_next_stream_item(stream_id) == "gen-1"
+        # original connection goes away -> stream starts lingering
+        self.daemon._clientDisconnect("conn1")
+        entry = self.daemon._get_stream_entry(stream_id)
+        assert entry is not None and entry.client is None and entry.linger_timestamp > 0
+        # a compliant reconnected consumer (same stream id) claims the stream and continues
+        current_context.client = "conn2"
+        try:
+            assert self.daemon_object.get_next_stream_item(stream_id) == "gen-2"
+        finally:
+            current_context.client = None
+        entry = self.daemon._get_stream_entry(stream_id)
+        assert entry.client == "conn2" and entry.linger_timestamp == 0
+        # housekeeping must not reclaim it now: it has an active consumer again
+        self.daemon._housekeeping()
+        assert stream_id in self.daemon.streaming_responses
+        assert events == []
+
+    def testLingerExpiryReturnsTerminatedStatus(self):
+        config.ITER_STREAM_LINGER = 0.01
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events), client="conn1")
+        self.daemon_object.get_next_stream_item(stream_id)
+        self.daemon._clientDisconnect("conn1")
+        time.sleep(0.1)
+        self.daemon._housekeeping()
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]
+        with pytest.raises(PyroError):
+            self.daemon_object.get_next_stream_item(stream_id)
+
+    def testLifetimeExpiryFinalizesStream(self):
+        config.ITER_STREAM_LIFETIME = 0.01
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events))
+        self.daemon_object.get_next_stream_item(stream_id)
+        time.sleep(0.1)
+        self.daemon._housekeeping()
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]
+
+    def testNoLingerClosesOnDisconnect(self):
+        config.ITER_STREAM_LINGER = 0.0
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events), client="conn1")
+        self.daemon_object.get_next_stream_item(stream_id)  # start the generator
+        self.daemon._clientDisconnect("conn1")
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]
+
+    def testOtherStreamsUnaffectedByFailure(self):
+        good_events, bad_events = [], []
+
+        class BadCloseGenerator:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return "item"
+
+            def close(self):
+                bad_events.append("bad-close")
+                raise RuntimeError("boom in cleanup")
+
+        bad_id = self._register_stream(BadCloseGenerator(), client="conn-bad")
+        good_id = self._register_stream(self.tracking_generator(good_events, "good"), client="conn-good")
+        self.daemon_object.get_next_stream_item(good_id)  # start the good generator
+        # the failure while closing one stream must not propagate nor prevent cleanup of the others
+        self.daemon._close_all_streams()
+        # both entries are gone; the broken one is not treated as a data source anymore
+        assert bad_id not in self.daemon.streaming_responses
+        assert good_id not in self.daemon.streaming_responses
+        assert good_events == [("good", "closed")]
+        assert bad_events == ["bad-close"]
+        # finalize itself reports the cleanup error when called directly (and stays idempotent)
+        bad_events.clear()
+        bad_entry = Pyro5.server._StreamResponseEntry("x", "c", BadCloseGenerator())
+        with pytest.raises(RuntimeError):
+            bad_entry.finalize(self.daemon)
+        assert bad_entry.finalize(self.daemon) is False  # second call is a no-op
+        # housekeeping survives a failing stream cleanup as well and keeps working
+        config.ITER_STREAM_LINGER = 0.0
+        another_id = self._register_stream(self.tracking_generator(good_events, "another"))
+        self.daemon._clientDisconnect("conn-x")  # nothing for this conn, must not raise
+        self.daemon._housekeeping()
+        assert another_id in self.daemon.streaming_responses
+
+    def testCloseAllStreamsOnDaemonClose(self):
+        events1, events2 = [], []
+        id1 = self._register_stream(self.tracking_generator(events1, "a"))
+        id2 = self._register_stream(self.tracking_generator(events2, "b"))
+        self.daemon_object.get_next_stream_item(id1)  # start both generators
+        self.daemon_object.get_next_stream_item(id2)
+        self.daemon.close()
+        assert id1 not in self.daemon.streaming_responses
+        assert id2 not in self.daemon.streaming_responses
+        assert events1 == [("a", "closed")]
+        assert events2 == [("b", "closed")]
+
+    def testConcurrentIterationAndExpiry(self):
+        # the stream must end exactly once even when iteration and expiry race
+        config.ITER_STREAM_LIFETIME = 0.1
+
+        def slow_generator():
+            try:
+                for i in range(100):
+                    time.sleep(0.02)
+                    yield i
+            finally:
+                events.append("closed")
+
+        events = []
+        stream_id = self._register_stream(slow_generator())
+        errors_seen = []
+
+        def iterate():
+            try:
+                while True:
+                    self.daemon_object.get_next_stream_item(stream_id)
+            except PyroError:
+                errors_seen.append("terminated")
+            except StopIteration:
+                errors_seen.append("exhausted")
+
+        def expire():
+            # wait until the stream is past its lifetime, then run housekeeping
+            time.sleep(0.2)
+            self.daemon._housekeeping()
+
+        with ThreadPoolExecutor(2) as pool:
+            f1 = pool.submit(iterate)
+            f2 = pool.submit(expire)
+            f1.result()
+            f2.result()
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == ["closed"]   # exactly one finalization, no double cleanup
+        assert errors_seen == ["terminated"]
+
+    def testConcurrentAllTerminationPathsRace(self):
+        # hammer the same stream simultaneously via iteration, explicit close,
+        # disconnect (no-linger) and housekeeping expiry: cleanup happens once only
+        config.ITER_STREAM_LINGER = 0.0
+        config.ITER_STREAM_LIFETIME = 0.0
+        events = []
+        stream_id = self._register_stream(self.tracking_generator(events), client="conn1")
+        self.daemon_object.get_next_stream_item(stream_id)  # start the generator
+        barrier = threading.Barrier(4)
+
+        def iterate():
+            barrier.wait()
+            try:
+                while True:
+                    self.daemon_object.get_next_stream_item(stream_id)
+            except (PyroError, StopIteration):
+                pass
+
+        def explicit_close():
+            barrier.wait()
+            self.daemon_object.close_stream(stream_id)
+
+        def disconnect():
+            barrier.wait()
+            self.daemon._clientDisconnect("conn1")
+
+        def housekeeping():
+            barrier.wait()
+            self.daemon._housekeeping()
+
+        with ThreadPoolExecutor(4) as pool:
+            futures = [pool.submit(iterate), pool.submit(explicit_close),
+                       pool.submit(disconnect), pool.submit(housekeeping)]
+            for future in futures:
+                future.result(timeout=10)
+        assert stream_id not in self.daemon.streaming_responses
+        assert events == [("gen", "closed")]   # finalized once regardless of winning path
+
+    def testFailingStreamDoesNotAffectNeighbourStreams(self):
+        # several live streams keep working while one of them fails to close
+        neighbour_events = []
+        neighbour_id = self._register_stream(self.tracking_generator(neighbour_events, "neighbour"),
+                                             client="conn-keep")
+
+        class ExplodingStream:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return "x"
+
+            def close(self):
+                raise RuntimeError("cleanup blew up")
+
+        doomed_id = self._register_stream(ExplodingStream(), client="conn-doom")
+        # closing the doomed stream raises but must leave the neighbour fully functional
+        doomed_entry = self.daemon._get_stream_entry(doomed_id)
+        with pytest.raises(RuntimeError):
+            doomed_entry.finalize(self.daemon)
+        assert doomed_id not in self.daemon.streaming_responses
+        assert neighbour_id in self.daemon.streaming_responses
+        assert self.daemon_object.get_next_stream_item(neighbour_id) == "neighbour-1"
+        assert self.daemon_object.get_next_stream_item(neighbour_id) == "neighbour-2"
+        self.daemon_object.close_stream(neighbour_id)
+        assert neighbour_events == [("neighbour", "closed")]
 
 
 class TestMetaInfo:

@@ -138,6 +138,51 @@ def behavior(instance_mode: str = "session", instance_creator: Optional[Callable
     return _behavior
 
 
+class _StreamResponseEntry(object):
+    """
+    Internal bookkeeping for a single streamed iterator/generator response.
+    Holds the actual stream (generator) plus the synchronization primitives needed
+    to make sure that concurrent access (active iteration, client close, disconnect
+    linger handling and housekeeper expiry) ends the underlying generator exactly once
+    and releases its resources (open files and such) deterministically.
+    """
+
+    def __init__(self, stream_id, client, stream):
+        self.stream_id = stream_id
+        self.client = client                # connection associated with the stream, None while lingering after disconnect
+        self.creation_timestamp = time.time()
+        self.linger_timestamp = 0           # 0 = not lingering, otherwise timestamp at which the client disconnected
+        self.stream = stream                # the actual iterator/generator
+        self.lock = threading.RLock()       # serializes iteration vs. finalization of this single stream
+        self.closed = False                 # guards the once-only resource cleanup
+
+    def finalize(self, daemon):
+        """
+        Remove the stream from the daemon and close the underlying generator exactly once,
+        no matter which path triggers it (explicit close, exhaustion/error, linger/lifetime expiry).
+        After finalization the stream is no longer a valid data source: it is removed from the
+        daemon's table before the generator is closed, so any subsequent iteration fails with a
+        clear 'item stream terminated' error. Closing the generator runs its cleanup (finally
+        blocks, context managers, open files etc). Errors while closing don't resurrect the stream.
+        """
+        with self.lock:
+            if self.closed:
+                return False
+            self.closed = True
+            with daemon._streams_lock:
+                # remove first, so nobody can treat this stream as a valid data source anymore
+                daemon.streaming_responses.pop(self.stream_id, None)
+            stream = self.stream
+            self.stream = None
+            self.client = None
+        # close the generator outside the stream lock: user cleanup code (finally blocks etc)
+        # must not block other operations on this or other streams.
+        close = getattr(stream, "close", None)
+        if close is not None:
+            close()
+        return True
+
+
 @expose
 class DaemonObject(object):
     """The part of the daemon that is exposed as a Pyro object."""
@@ -175,22 +220,29 @@ class DaemonObject(object):
             raise errors.DaemonError("unknown object")
 
     def get_next_stream_item(self, streamId):
-        if streamId not in self.daemon.streaming_responses:
+        entry = self.daemon._get_stream_entry(streamId)
+        if entry is None:
             raise errors.PyroError("item stream terminated")
-        client, timestamp, linger_timestamp, stream = self.daemon.streaming_responses[streamId]
-        if client is None:
-            # reset client connection association (can be None if proxy disconnected)
-            self.daemon.streaming_responses[streamId] = (current_context.client, timestamp, 0, stream)
-        try:
-            return next(stream)
-        except Exception:
-            # in case of error (or StopIteration!) the stream is removed
-            del self.daemon.streaming_responses[streamId]
-            raise
+        with entry.lock:
+            if entry.closed:
+                raise errors.PyroError("item stream terminated")
+            if entry.client is None:
+                # reclaim the lingering stream for the active, reconnected consumer
+                entry.client = current_context.client
+                entry.linger_timestamp = 0
+            try:
+                return next(entry.stream)
+            except Exception:
+                # StopIteration (exhausted) or any error: finalize once and propagate
+                entry.finalize(self.daemon)
+                raise
 
     def close_stream(self, streamId):
-        if streamId in self.daemon.streaming_responses:
-            del self.daemon.streaming_responses[streamId]
+        entry = self.daemon._get_stream_entry(streamId)
+        if entry is not None:
+            # finalize is idempotent: if the stream already ended via exhaustion or
+            # housekeeper expiry, this is a no-op rather than a double cleanup.
+            entry.finalize(self.daemon)
 
 
 class Daemon(object):
@@ -252,7 +304,8 @@ class Daemon(object):
         self.objectsById = {pyroObject._pyroId: pyroObject}
         log.debug("pyro protocol version: %d", protocol.PROTOCOL_VERSION)
         self._pyroInstances = {}   # pyro objects for instance_mode=single (singletons, just one per daemon)
-        self.streaming_responses = {}   # stream_id -> (client, creation_timestamp, linger_timestamp, stream)
+        self.streaming_responses = {}   # stream_id -> _StreamResponseEntry
+        self._streams_lock = threading.RLock()  # protects the streaming_responses table itself
         self.housekeeper_lock = threading.Lock()
         self._disconnect_lock = threading.Lock()
         self.create_single_instance_lock = threading.Lock()
@@ -303,7 +356,7 @@ class Daemon(object):
     def shutdown(self):
         """Cleanly terminate a daemon that is running in the requestloop."""
         log.debug("daemon shutting down")
-        self.streaming_responses = {}
+        self._close_all_streams()
         time.sleep(0.02)
         self.__mustshutdown.set()
         if self.transportServer:
@@ -528,17 +581,26 @@ class Daemon(object):
         with self._disconnect_lock:
             if config.ITER_STREAM_LINGER > 0:
                 # client goes away, keep streams around for a bit longer (allow reconnect)
-                for streamId in list(self.streaming_responses):
-                    info = self.streaming_responses.get(streamId, None)
-                    if info and info[0] is conn:
-                        _, timestamp, _, stream = info
-                        self.streaming_responses[streamId] = (None, timestamp, time.time(), stream)
+                for streamId in self._snapshot_stream_ids():
+                    entry = self._get_stream_entry(streamId)
+                    if entry is None:
+                        continue
+                    with entry.lock:
+                        if entry.closed or entry.client is not conn:
+                            continue
+                        # mark as lingering: an active (reconnected) consumer can still claim it
+                        entry.client = None
+                        entry.linger_timestamp = time.time()
             else:
                 # client goes away, close any streams it had open as well
-                for streamId in list(self.streaming_responses):
-                    info = self.streaming_responses.get(streamId, None)
-                    if info and info[0] is conn:
-                        del self.streaming_responses[streamId]
+                for streamId in self._snapshot_stream_ids():
+                    entry = self._get_stream_entry(streamId)
+                    if entry is None:
+                        continue
+                    with entry.lock:
+                        belongs = not entry.closed and entry.client is conn
+                    if belongs:
+                        entry.finalize(self)
         self.clientDisconnect(conn)  # user overridable hook
 
     def _housekeeping(self):
@@ -548,23 +610,32 @@ class Daemon(object):
         if self._shutting_down:
             return
         with self.housekeeper_lock:
-            if self.streaming_responses:
-                if config.ITER_STREAM_LIFETIME > 0:
-                    # cleanup iter streams that are past their lifetime
-                    for streamId in list(self.streaming_responses.keys()):
-                        info = self.streaming_responses.get(streamId, None)
-                        if info:
-                            last_use_period = time.time() - info[1]
-                            if 0 < config.ITER_STREAM_LIFETIME < last_use_period:
-                                del self.streaming_responses[streamId]
-                if config.ITER_STREAM_LINGER > 0:
-                    # cleanup iter streams that are past their linger time
-                    for streamId in list(self.streaming_responses.keys()):
-                        info = self.streaming_responses.get(streamId, None)
-                        if info and info[2]:
-                            linger_period = time.time() - info[2]
-                            if linger_period > config.ITER_STREAM_LINGER:
-                                del self.streaming_responses[streamId]
+            now = time.time()
+            for streamId in self._snapshot_stream_ids():
+                entry = self._get_stream_entry(streamId)
+                if entry is None:
+                    continue
+                expired = False
+                with entry.lock:
+                    if entry.closed:
+                        continue
+                    if config.ITER_STREAM_LIFETIME > 0:
+                        # cleanup iter streams that are past their maximum lifetime
+                        if now - entry.creation_timestamp > config.ITER_STREAM_LIFETIME:
+                            expired = True
+                    # only reclaim lingering streams whose disconnect linger window has passed;
+                    # streams that were reclaimed by an active compliant consumer
+                    # (client is set again, linger_timestamp reset to 0) must stay alive
+                    if not expired and entry.linger_timestamp and config.ITER_STREAM_LINGER > 0:
+                        if now - entry.linger_timestamp > config.ITER_STREAM_LINGER:
+                            expired = True
+                if expired:
+                    try:
+                        entry.finalize(self)
+                    except Exception:
+                        # a failure while closing one stream must not take down housekeeping
+                        # nor affect any of the other streams still in use
+                        log.warning("error closing expired item stream %s", streamId, exc_info=True)
             self.housekeeping()
 
     def housekeeping(self):
@@ -756,7 +827,7 @@ class Daemon(object):
     def close(self):
         """Close down the server and release resources"""
         self.__mustshutdown.set()
-        self.streaming_responses = {}
+        self._close_all_streams()
         if self.transportServer:
             log.debug("daemon closing")
             self.transportServer.close()
@@ -811,10 +882,33 @@ class Daemon(object):
                 if type(data) in (type({}.keys()), type({}.values()), type({}.items())):
                     raise errors.PyroError("won't serialize or stream lazy dict iterators, convert to list yourself")
                 stream_id = str(uuid.uuid4())
-                self.streaming_responses[stream_id] = (client, time.time(), 0, data)
+                with self._streams_lock:
+                    self.streaming_responses[stream_id] = _StreamResponseEntry(stream_id, client, data)
                 return True, stream_id
             return True, None
         return False, data
+
+    def _get_stream_entry(self, stream_id):
+        """Look up a stream entry, or None if it has been finalized/terminated."""
+        with self._streams_lock:
+            return self.streaming_responses.get(stream_id)
+
+    def _snapshot_stream_ids(self):
+        """Snapshot of the current stream ids, safe to iterate while entries get removed."""
+        with self._streams_lock:
+            return list(self.streaming_responses)
+
+    def _close_all_streams(self):
+        """Finalize every active stream exactly once (used on daemon shutdown/close)."""
+        for stream_id in self._snapshot_stream_ids():
+            entry = self._get_stream_entry(stream_id)
+            if entry is None:
+                continue
+            try:
+                entry.finalize(self)
+            except Exception:
+                # one failing generator cleanup must not prevent the others from being released
+                log.warning("error closing item stream %s", stream_id, exc_info=True)
 
     def __deserializeBlobArgs(self, protocolmsg):
         import marshal
